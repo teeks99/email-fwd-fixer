@@ -2,20 +2,81 @@ name: Publish Docker Image
 
 on:
   push:
+  pull_request: # From forks, GitHub runs these with no secrets and a read-only token
   schedule:
-    - cron: '0 0 * * 0' # Runs at 00:00 every Sunday
+    - cron: '17 6 * * *' # Daily at 06:17 UTC (GitHub delays runs at the top of the hour the most)
   workflow_dispatch:
 
 jobs:
+  check:
+    name: Check whether to build
+    # Pushes, pull requests and manual runs always build. A scheduled run builds
+    # only when the Python image in the Dockerfile's FROM line has changed since
+    # the published image was built. Pull requests from this repo's own branches
+    # (such as Dependabot's) are skipped, since pushing the branch already built it.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+    steps:
+      - name: Check out the repo
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v7
+
+      # Signed in, the lookups below use your Docker Hub account's rate limit
+      # rather than the one for the runner's IP address.
+      - name: Log in to Docker Hub
+        if: github.event_name == 'schedule'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compare the published image with the current Python image
+        id: compare
+        env:
+          PUBLISHED: teeks99/email-fwd-fixer:latest
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "Pushes, pull requests and manual runs always build."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Prints an image's linux/amd64 layer IDs as a JSON array.
+          layers() {
+            docker buildx imagetools inspect "$1" --format '{{json .Image}}' |
+              jq -ce '(if has("rootfs") then . else .["linux/amd64"] end).rootfs.diff_ids | select(length > 0)'
+          }
+          base=$(awk 'toupper($1) == "FROM" { print $2; exit }' Dockerfile)
+
+          # The published image is current if its first layers are the base image's layers.
+          if ! base_layers=$(layers "$base") || ! published_layers=$(layers "$PUBLISHED"); then
+            echo "::warning::Couldn't compare $PUBLISHED with $base, so building anyway."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif jq -en --argjson base "$base_layers" --argjson published "$published_layers" \
+              '$published[:($base | length)] == $base' > /dev/null; then
+            echo "::notice::$PUBLISHED is already built on the current $base. Nothing to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$base has changed since $PUBLISHED was built. Building."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   push_to_registry:
     name: Build and test image (push from main only)
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
-      # Only main publishes (pushes, the Sunday rebuild, manual runs on main).
-      # Every other branch, including Dependabot's, just builds and tests.
+      # Only main publishes (pushes, scheduled rebuilds, manual runs on main).
+      # Pull requests and other branches, including Dependabot's, just build and
+      # test. A pull request's ref is refs/pull/<number>/merge, never main.
       PUBLISH: ${{ github.ref == 'refs/heads/main' }}
     steps:
       - name: Check out the repo
@@ -77,10 +138,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   keepalive:
-    name: Keep the weekly rebuild enabled
+    name: Keep the daily check enabled
     # GitHub disables scheduled workflows in public repos after 60 days without
     # repository activity. If main has been quiet for 45 days, push an empty
-    # commit so the Sunday rebuild keeps picking up Python base image updates.
+    # commit so the daily check keeps picking up Python image updates.
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
@@ -99,5 +160,5 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --allow-empty -m "Keepalive: keep GitHub from disabling the weekly image rebuild"
+          git commit --allow-empty -m "Keepalive: keep GitHub from disabling the daily image check"
           git push origin "HEAD:$GITHUB_REF"
